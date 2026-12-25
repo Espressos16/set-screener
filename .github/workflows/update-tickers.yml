@@ -5,6 +5,9 @@ on:
   workflow_dispatch:           # ปุ่มกดรันเอง
 permissions:
   contents: write
+concurrency:
+  group: repo-writes
+  cancel-in-progress: false
 jobs:
   update:
     runs-on: ubuntu-latest
