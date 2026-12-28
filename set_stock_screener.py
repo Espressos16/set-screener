@@ -1,15 +1,18 @@
 """
-SET Stock Screener & Ranking Dashboard  (v3)
+Yeah Screener  (v4)  -  Screener & Ranking Dashboard
 ปรัชญา: Fundamental -> Consensus -> Valuation -> Technical (LEOJEZ Std Dev Channel, RSI, Stochastic) -> Risk
 วิธีใช้ (Anaconda Prompt):
     pip install -U yfinance curl_cffi openpyxl        (ถ้าเคยติดตั้งแล้วข้ามได้)
     python set_stock_screener.py
-ผลลัพธ์: stock_dashboard.html, stock_screener_data.xlsx, consensus_history.csv (สะสมไว้ใช้คำนวณ revision ครั้งถัดไป)
+ผลลัพธ์: stock_dashboard.html, stock_screener_data.xlsx,
+         consensus_history.csv (สะสมไว้คำนวณ revision), picks_history.csv (สะสมประวัติ Pick of the Week/Month)
 
 รายชื่อที่สแกน
   - tickers.txt  หุ้น SET (บรรทัดละ 1 ตัว, บรรทัดที่ขึ้นต้นด้วย # ถูกข้าม)  <- update_tickers.py จะเขียนทับไฟล์นี้
   - assets.txt   ดัชนี/ทอง/Bitcoin/อื่นๆ รูปแบบ  ชื่อที่แสดง,Yahoo symbol,ชื่อเต็ม,กลุ่ม  (ถ้าไม่มีไฟล์ จะใช้รายการในสคริปต์)
-ดัชนีและสินทรัพย์จะไม่เข้า Ranking (ไม่มีงบ/consensus) แต่ได้ LEOJEZ, RSI, Stochastic และตาราง Performance
+ดัชนีและสินทรัพย์ไม่เข้า Ranking/Picks (ไม่มีงบ/consensus) แต่ได้ LEOJEZ, RSI, Stochastic และตาราง Performance
+
+ตั้งค่า Pick ได้ที่ PICK_CFG ด้านล่าง
 """
 import os, sys, json, math, time, datetime as dt
 import numpy as np, pandas as pd, yfinance as yf
@@ -20,6 +23,24 @@ CHECK = ("LH", "1mo", 64)     # พิมพ์ค่าตัวนี้ไว
 N_SER = 90                    # จำนวนแท่งที่เก็บไว้วาดกราฟใน Stock Detail (>= length 64 + 25)
 EPOCH = dt.date(1970, 1, 1).toordinal()
 STOCK_GROUP = "หุ้น SET"
+
+# ---------------- ตั้งค่า Pick of the Week / Month ----------------
+PICK_CFG = dict(
+    n=5,                       # จำนวน pick ต่อแถว
+    min_turn=20.0,             # ซื้อขายเฉลี่ยขั้นต่ำ ล้านบาท/วัน
+    min_cov=70.0,              # ข้อมูลครบขั้นต่ำ %
+    min_analysts=3,            # ต้องมี consensus: มีเป้าราคาและนักวิเคราะห์อย่างน้อยกี่คน
+    z_strict=-2.0,             # เกณฑ์หลัก: หลุด -2 SD
+    z_relaxed=-1.5,            # ผ่อนเกณฑ์ถ้าไม่ครบ n ตัว
+    min_score=45.0,            # คะแนนรวมขั้นต่ำ (ต่ำกว่านี้ Ranking จัดเป็น Avoid)
+    trend_len=64,              # length ของเทรนด์รายเดือนในคะแนน (เหมือนค่าเริ่มต้นของ Ranking)
+    W=dict(F=10, C=35, V=5, T=45, R=5),   # น้ำหนักคงที่ของ Pick
+)
+PICK_HIST = "picks_history.csv"
+TH_MON = ["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
+TH_MON_FULL = ["", "มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน", "กรกฎาคม", "สิงหาคม",
+               "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"]
+TH_DAY = ["จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส.", "อา."]
 
 UNIVERSE = """AAV ADVANC AEONTS AMATA AOT AP AURA AWC BA BAM BANPU BBL BCH BCP BCPG BDMS BEM BGRIM BH BJC
 BLA BTG BTS CBG CCET CENTEL CHG CK COM7 CPALL CPF CPN CRC DELTA DOHOME EA EGCO ERW GLOBAL GPSC
@@ -165,7 +186,246 @@ def perf(px):
     out["pos52"] = (last - lo) / (hi - lo) if hi > lo else None
     return {k: nz(v, 3 if k == "pos52" else 2) for k, v in out.items()}
 
-TEMPLATE = r"""<!doctype html><html lang="th"><meta charset="utf-8"><title>SET Screener</title>
+# ====================================================================================
+#  Scoring (พอร์ตจาก JavaScript ของ dashboard ให้ตรงกัน ใช้คำนวณ Pick และบันทึกประวัติ)
+# ====================================================================================
+def _lin(x, a, b, mx):
+    if x is None:
+        return None
+    return max(0.0, min(mx, (x - a) / (b - a) * mx))
+
+def score_py(r, z, W=None):
+    """คืน dict(tot, cov, cs{F,C,V,T,R}, q) -- z = ค่า z ของ LEOJEZ ที่ใช้ให้คะแนน"""
+    W = W or PICK_CFG["W"]
+    g = lambda k: r.get(k)
+    fin = "Financial" in (r.get("sector") or "")
+    up = (g("tgt") / r["price"] - 1) * 100 if g("tgt") else None
+    pe = g("fpe") if (g("fpe") or 0) > 0 else (g("tpe") if (g("tpe") or 0) > 0 else None)
+    rev = g("epsRev") if g("epsRev") is not None else g("tgtChg")
+    k_, d_, kp_, dp_ = g("kW"), g("dW"), g("kWp"), g("dWp")
+    cross = None not in (k_, d_, kp_, dp_) and kp_ <= dp_ and k_ > d_
+    chM = (r.get("ch") or {}).get(f"M{PICK_CFG['trend_len']}")
+    rs, rsp = g("rsiW"), g("rsiWp")
+    de, pbv, rec, nAn = g("de"), g("pbv"), g("rec"), g("nAn")
+    cats = {
+        "F": [(_lin(g("roe"), 0, 20, 8), 8), (_lin(g("eg"), -20, 20, 7), 7), (_lin(g("pm"), 0, 15, 4), 4),
+              (None if (fin or de is None) else _lin(-de, -200, -50, 6), 6)],
+        "C": [(_lin(up, 0, 30, 12), 12), (None if rec is None else _lin(-rec, -3.5, -1.5, 5), 5),
+              (_lin(nAn, 0, 10, 3), 3), (_lin(rev, -5, 5, 5), 5)],
+        "V": [(None if pe is None else _lin(-pe, -25, -8, 10), 10),
+              (None if (pbv is None or pbv <= 0) else _lin(-pbv, -4, -1, 5), 5), (_lin(g("dy"), 0, 6, 5), 5)],
+        "T": [(None if z is None else (10 if z <= -2.5 else 8 if z <= -2 else 5 if z <= -1 else 2 if z <= 0 else 0), 10),
+              (None if k_ is None else min(5, (3 if k_ < 20 else 2 if k_ < 30 else 1 if k_ < 50 else 0) + (2 if cross else 0)), 5),
+              (None if rs is None else min(5, (3 if rs < 30 else 2 if rs < 40 else 1 if rs < 50 else 0) + (2 if (rs > (rsp if rsp is not None else 0)) else 0)), 5),
+              (None if chM is None else ((2 if (chM.get("trend") or 0) > 0 else 0) + (1 if g("upWk") else 0)
+                                         + (2 if (g("upWk") and (g("volR") or 0) >= 1.2) else 0)), 5)],
+        "R": [(None if g("turn") is None else (3 if g("turn") >= 100 else 2 if g("turn") >= 20 else 1 if g("turn") >= 5 else 0), 3),
+              (None if g("vola") is None else (2 if g("vola") <= 25 else 1 if g("vola") <= 40 else 0), 2)],
+    }
+    tot = ws = cov = 0.0
+    cs = {}
+    for k, items in cats.items():
+        a = [(p, m) for p, m in items if p is not None]
+        mx = sum(m for _, m in a)
+        cov += mx
+        if mx:
+            cs[k] = sum(p for p, _ in a) / mx * W[k]
+            tot += cs[k]; ws += W[k]
+        else:
+            cs[k] = None
+    T = tot / ws * 100 if ws else 0.0
+    return dict(tot=T, cov=cov, cs=cs)
+
+def _fmt(x, nd=1, sign=False):
+    if x is None:
+        return "–"
+    return f"{x:+.{nd}f}" if sign else f"{x:.{nd}f}"
+
+def _zinfo(r, tf):
+    best = None
+    for n in LENGTHS:
+        c = (r.get("ch") or {}).get(f"{tf}{n}")
+        if c and c.get("z") is not None and (best is None or c["z"] < best[0]):
+            best = (c["z"], n, c)
+    return best
+
+def _reversal(r, tf):
+    if tf == "W":
+        k, d, kp, dp, rs, rp = r.get("kW"), r.get("dW"), r.get("kWp"), r.get("dWp"), r.get("rsiW"), r.get("rsiWp")
+    else:
+        k, d, kp, dp, rs, rp = r.get("kM"), r.get("dM"), r.get("kMp"), r.get("dMp"), r.get("rsiM"), r.get("rsiMp")
+    cross = None not in (k, d, kp, dp) and kp <= dp and k > d
+    turn_up = rs is not None and rp is not None and rs > rp and rs < 50
+    return cross, turn_up
+
+def _gate(r, sc):
+    """คืนเหตุผลที่ถูกตัดสิทธิ์ (ข้อแรกที่ไม่ผ่าน) หรือ None ถ้าผ่าน"""
+    C = PICK_CFG
+    if r.get("turn") is None or r["turn"] < C["min_turn"]:
+        return "ซื้อขายน้อย"
+    if sc["cov"] < C["min_cov"]:
+        return "ข้อมูลไม่ครบ"
+    if not r.get("tgt") or r.get("nAn") is None or r["nAn"] < C["min_analysts"]:
+        return "ไม่มี consensus"
+    eps, pm = r.get("teps"), r.get("pm")
+    if eps is not None:
+        if eps < 0:
+            return "กำไรติดลบ"
+    elif pm is not None:
+        if pm < 0:
+            return "กำไรติดลบ"
+    else:
+        return "ไม่มีข้อมูลกำไร"
+    if sc["tot"] < C["min_score"]:
+        return f"คะแนนต่ำกว่า {C['min_score']:.0f}"
+    return None
+
+def _texts(r, tf, z, n, c, relaxed, sc, cross, turn_up):
+    tfn = "รายสัปดาห์" if tf == "W" else "รายเดือน"
+    lvl = c["mid"] - 2 * c["std"]
+    dist = (r["price"] / lvl - 1) * 100
+    R, X = [], []
+    if relaxed:
+        R.append(f"ผ่อนเกณฑ์: z {tfn} = {z:.2f} SD (length {n}) ยังไม่หลุด −2 SD · เส้น −2 SD = {lvl:.2f} ห่าง {dist:+.1f}%")
+    else:
+        R.append(f"หลุดเส้น −2 SD {tfn}: z = {z:.2f} (length {n}) · เส้น −2 SD = {lvl:.2f} ห่าง {dist:+.1f}%")
+    up = (r["tgt"] / r["price"] - 1) * 100 if r.get("tgt") else None
+    s = f"Consensus: เป้าเฉลี่ย {r['tgt']:.2f} (upside {round(up):+d}%) · นักวิเคราะห์ {int(r['nAn'])} คน"
+    if r.get("recKey"):
+        s += f" · {str(r['recKey']).replace('_', ' ')}"
+    if r.get("epsRev") is not None:
+        s += f" · EPS revision 90 วัน {r['epsRev']:+.1f}%"
+    elif r.get("tgtChg") is not None:
+        s += f" · เป้าเปลี่ยน {r['tgtChg']:+.1f}% จากครั้งก่อน"
+    R.append(s)
+    parts = []
+    if r.get("roe") is not None: parts.append(f"ROE {round(r['roe'])}%")
+    if r.get("eg") is not None: parts.append(f"กำไรโต {round(r['eg']):+d}%")
+    if r.get("teps") is not None: parts.append(f"EPS ย้อนหลัง {r['teps']:.2f}")
+    elif r.get("pm") is not None: parts.append(f"Net margin {r['pm']:.0f}%")
+    R.append("งบ: กำไรไม่ติดลบ" + (" · " + " · ".join(parts) if parts else ""))
+    v = []
+    pe = r["fpe"] if (r.get("fpe") or 0) > 0 else (r["tpe"] if (r.get("tpe") or 0) > 0 else None)
+    if pe is not None: v.append(("Fwd P/E " if (r.get("fpe") or 0) > 0 else "P/E ") + f"{pe:.1f}")
+    if r.get("pbv") is not None and r["pbv"] > 0: v.append(f"P/BV {r['pbv']:.2f}")
+    if r.get("dy") is not None: v.append(f"ปันผล {r['dy']:.1f}%")
+    if v: R.append("มูลค่า: " + " · ".join(v))
+    if tf == "W":
+        rs, rp, k, d = r.get("rsiW"), r.get("rsiWp"), r.get("kW"), r.get("dW")
+    else:
+        rs, rp, k, d = r.get("rsiM"), r.get("rsiMp"), r.get("kM"), r.get("dM")
+    m = []
+    if rs is not None: m.append(f"RSI {'W' if tf == 'W' else 'M'} {rs:.0f}" + ((" ↑" if rs > rp else " ↓") if rp is not None else ""))
+    if k is not None and d is not None: m.append(f"Stoch %K/%D {k:.0f}/{d:.0f}" + (" ตัดขึ้น" if cross else ""))
+    if m: R.append("โมเมนตัม: " + " · ".join(m))
+    if not (cross or turn_up): X.append(f"ยังไม่มีสัญญาณกลับตัว ({tfn})")
+    if sc["cov"] < 85: X.append(f"ข้อมูลครบ {sc['cov']:.0f}%")
+    if r.get("turn") is not None and r["turn"] < 50: X.append(f"ซื้อขายน้อย ({r['turn']:.0f} ล้านบาท/วัน)")
+    if r["nAn"] < 5: X.append(f"นักวิเคราะห์น้อย ({int(r['nAn'])} คน)")
+    if up is not None and up < 10: X.append(f"upside จากเป้าเฉลี่ยต่ำ ({round(up):+d}%)")
+    if r.get("eg") is not None and r["eg"] < 0: X.append(f"กำไรเติบโตติดลบ ({round(r['eg']):+d}%)")
+    if r.get("vola") is not None and r["vola"] > 40: X.append(f"ผันผวนสูง ({r['vola']:.0f}%/ปี)")
+    return R, X
+
+def th_date(d):
+    return f"{TH_DAY[d.weekday()]} {d.day} {TH_MON[d.month]} {d.year}"
+
+def week_info(asof):
+    iso = asof.isocalendar()
+    s = asof - dt.timedelta(days=asof.weekday()); e = s + dt.timedelta(days=6)
+    rng = (f"{s.day} {TH_MON[s.month]} – {e.day} {TH_MON[e.month]}" if s.month != e.month
+           else f"{s.day} – {e.day} {TH_MON[s.month]}")
+    return f"{iso[0]}-W{iso[1]:02d}", f"สัปดาห์ที่ {iso[1]}/{iso[0]}", rng
+
+def build_picks(stocks, asof):
+    C = PICK_CFG
+    wk_key, wk_label, wk_range = week_info(asof)
+    mo_key, mo_label = f"{asof.year}-{asof.month:02d}", f"{TH_MON_FULL[asof.month]} {asof.year}"
+    out = dict(asof=asof.isoformat(), asof_th=th_date(asof),
+               cfg=dict(n=C["n"], W=C["W"], min_turn=C["min_turn"], min_cov=C["min_cov"], min_analysts=C["min_analysts"],
+                        z_strict=C["z_strict"], z_relaxed=C["z_relaxed"], min_score=C["min_score"]))
+    for blk, tf, key, label, rng in (("week", "W", wk_key, wk_label, wk_range), ("month", "M", mo_key, mo_label, "")):
+        strict, relax, excl = [], [], {}
+        n_strict = n_relax = 0
+        for r in stocks:
+            zi = _zinfo(r, tf)
+            if zi is None or zi[0] > C["z_relaxed"]:
+                continue
+            z, n, c = zi
+            is_strict = z <= C["z_strict"]
+            n_strict += is_strict; n_relax += (not is_strict)
+            sc = score_py(r, z)
+            why = _gate(r, sc)
+            if why:
+                excl[why] = excl.get(why, 0) + 1
+                continue
+            cross, turn_up = _reversal(r, tf)
+            R, X = _texts(r, tf, z, n, c, not is_strict, sc, cross, turn_up)
+            lvl = c["mid"] - 2 * c["std"]
+            p = dict(s=r["s"], name=r.get("name") or r["s"], sector=r.get("sector") or "-", price=r["price"],
+                     score=round(sc["tot"], 1), z=round(z, 3), n=n, lvl=round(lvl, 3),
+                     dist=round((r["price"] / lvl - 1) * 100, 2), relaxed=not is_strict, rv=bool(cross or turn_up),
+                     cov=round(sc["cov"], 1), cs={k: (None if v is None else round(v, 2)) for k, v in sc["cs"].items()},
+                     reasons=R, cautions=X)
+            (strict if is_strict else relax).append(p)
+        key_sort = lambda p: (-p["score"], p["s"])
+        strict.sort(key=key_sort); relax.sort(key=key_sort)
+        picks = strict[:C["n"]]
+        if len(picks) < C["n"]:
+            picks += relax[:C["n"] - len(picks)]
+        out[blk] = dict(key=key, label=label, range=rng, picks=picks, n_strict=n_strict, n_relax=n_relax,
+                        n_ok=len(strict) + len(relax), excl=excl)
+    return out
+
+def update_picks_history(P, bench):
+    cols = ["type", "period", "asof", "rank", "symbol", "price", "score", "z", "relaxed", "bench"]
+    new = []
+    for typ, blk in (("W", P["week"]), ("M", P["month"])):
+        for i, p in enumerate(blk["picks"], 1):
+            new.append(dict(type=typ, period=blk["key"], asof=P["asof"], rank=i, symbol=p["s"], price=p["price"],
+                            score=p["score"], z=p["z"], relaxed=int(p["relaxed"]), bench=bench if bench is not None else ""))
+    if os.path.exists(PICK_HIST):
+        old = pd.read_csv(PICK_HIST, dtype=str).fillna("")
+        for typ in ("W", "M"):                            # รันซ้ำวันเดียวกัน -> เขียนทับของวันนั้น
+            old = old[~((old["type"] == typ) & (old["asof"] == P["asof"]))]
+    else:
+        old = pd.DataFrame(columns=cols)
+    new_df = pd.DataFrame(new, columns=cols)
+    res = new_df if old.empty else (old if new_df.empty else pd.concat([old, new_df], ignore_index=True))
+    res.to_csv(PICK_HIST, index=False)
+
+def build_hist(price_now, bench_now, cur_keys):
+    out = {"W": [], "M": []}
+    if not os.path.exists(PICK_HIST):
+        return out
+    df = pd.read_csv(PICK_HIST, dtype=str).fillna("")
+    for typ, lim in (("W", 8), ("M", 6)):
+        d = df[df["type"] == typ]
+        for per in sorted(d["period"].unique(), reverse=True)[:lim]:
+            g = d[d["period"] == per]
+            first = g["asof"].min()
+            g = g[g["asof"] == first].copy()
+            g["rk"] = g["rank"].astype(int)
+            g = g.sort_values("rk")
+            picks = []
+            for _, x in g.iterrows():
+                p0 = float(x["price"]); p1 = price_now.get(x["symbol"])
+                picks.append(dict(s=x["symbol"], p0=p0, p1=p1, relaxed=bool(int(x["relaxed"] or 0)),
+                                  ret=round((p1 / p0 - 1) * 100, 2) if (p1 and p0) else None))
+            rets = [p["ret"] for p in picks if p["ret"] is not None]
+            avg = round(sum(rets) / len(rets), 2) if rets else None
+            b0 = float(g["bench"].iloc[0]) if g["bench"].iloc[0] not in ("", None) else None
+            bench = round((bench_now / b0 - 1) * 100, 2) if (b0 and bench_now) else None
+            if typ == "W":
+                y, w = per.split("-W"); label = f"สัปดาห์ที่ {int(w)}/{y}"
+            else:
+                y, m = per.split("-"); label = f"{TH_MON_FULL[int(m)]} {y}"
+            out[typ].append(dict(period=per, label=label, first=first, first_th=th_date(dt.date.fromisoformat(first)),
+                                 cur=(per == cur_keys[typ]), picks=picks, avg=avg, bench=bench,
+                                 excess=round(avg - bench, 2) if (avg is not None and bench is not None) else None))
+    return out
+
+TEMPLATE = r"""<!doctype html><html lang="th"><meta charset="utf-8"><title>Yeah Screener</title>
 <meta name="viewport" content="width=device-width,initial-scale=1"><style>
 :root{--bg:#0d1117;--pn:#161b22;--bd:#30363d;--tx:#e6edf3;--mu:#8b949e;--g:#3fb950;--r:#f85149;--y:#f5c84c;--b:#58a6ff;--o:#f0883e}
 *{box-sizing:border-box}body{background:var(--bg);color:var(--tx);font-family:Segoe UI,Tahoma,sans-serif;margin:0;padding:18px;font-size:14px}
@@ -193,37 +453,51 @@ svg text{fill:var(--mu);font-size:11px}.hide{display:none}
 .tip{position:absolute;display:none;pointer-events:none;background:#0d1117;border:1px solid #484f58;border-radius:8px;padding:7px 10px;font-size:12px;z-index:5;white-space:nowrap;box-shadow:0 4px 14px #000a}
 .tip table{width:auto}.tip td{border:0;padding:1px 12px 1px 0;font-family:Consolas,monospace}.tip td:last-child{padding-right:0;text-align:right}
 .pstrip{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.note{font-size:12px;color:var(--mu)}
+.ptitle{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:18px 0 6px}.ptitle h2{margin:0;font-size:21px}
+.pill{padding:3px 10px;border-radius:12px;background:#21262d;font-size:12px;color:var(--tx)}
+.pk{display:grid;grid-template-columns:repeat(auto-fill,minmax(225px,1fr));gap:10px}
+.pc{background:var(--pn);border:1px solid var(--bd);border-radius:10px;padding:12px;cursor:pointer;display:flex;flex-direction:column;gap:7px}
+.pc:hover{border-color:var(--y)}.pc.rx{border-style:dashed;border-color:#a0401a}
+.ph{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.rk{font-size:19px}
+.pc ul{margin:0;padding-left:16px;font-size:12.5px;line-height:1.5}.pc ul.cw{color:var(--y)}
+.pc .mb{display:block;width:100%}
+details summary{outline:none}
 </style>
-<h1>SET Screener <b>__N__</b> หุ้น<span id="hA"> + <b>__NA__</b> ดัชนี/สินทรัพย์</span> · Ranking 100 คะแนน</h1>
-<div class="mu">ข้อมูล Yahoo Finance ณ __DATE__ · LEOJEZ Std Dev Channel (แปลจาก Pine Script) · RSI(14) / Stochastic(14,3,3) รายสัปดาห์ · ไม่ใช่คำแนะนำการลงทุน</div>
-<div class="tabs"><button data-t="rank" class="on">🏆 Ranking</button><button data-t="watch">🎯 Entry Watchlist</button><button data-t="cons">📊 Consensus</button><button data-t="perf">🌍 Performance</button><button data-t="det">🔍 Stock Detail</button></div>
-<div class="bar">
+<h1>Yeah Screener <b>__N__</b> หุ้น<span id="hA"> + <b>__NA__</b> ดัชนี/สินทรัพย์</span> · Ranking 100 คะแนน</h1>
+<div class="mu">ข้อมูล Yahoo Finance ณ __DATE__ · LEOJEZ Std Dev Channel (แปลจาก Pine Script) · RSI(14) / Stochastic(14,3,3) · ไม่ใช่คำแนะนำการลงทุน</div>
+<div class="tabs"><button data-t="picks" class="on">⭐ Picks</button><button data-t="rank">🏆 Ranking</button><button data-t="watch">🎯 Entry Watchlist</button><button data-t="cons">📊 Consensus</button><button data-t="perf">🌍 Performance</button><button data-t="det">🔍 Stock Detail</button></div>
+<div class="bar hide" id="bar">
  <label>LEOJEZ Length <select id="len"><option>32</option><option selected>64</option></select></label>
  <label>Timeframe <select id="tf"><option value="ANY">Weekly หรือ Monthly (ต่ำสุด)</option><option value="W">Weekly</option><option value="M">Monthly</option></select></label>
  <span class="mu">น้ำหนัก</span>
- <label>F<input class="w" id="wF" type="number" value="25"></label><label>C<input class="w" id="wC" type="number" value="25"></label>
- <label>V<input class="w" id="wV" type="number" value="20"></label><label>T<input class="w" id="wT" type="number" value="25"></label><label>R<input class="w" id="wR" type="number" value="5"></label>
+ <label>F<input class="w" id="wF" type="number" value="10"></label><label>C<input class="w" id="wC" type="number" value="35"></label>
+ <label>V<input class="w" id="wV" type="number" value="5"></label><label>T<input class="w" id="wT" type="number" value="45"></label><label>R<input class="w" id="wR" type="number" value="5"></label>
  <label>ซื้อขายขั้นต่ำ <input class="w" id="minT" type="number" value="20" min="0"> ล้านบาท/วัน</label>
  <label>กลุ่ม <select id="sec"><option value="">ทั้งหมด</option></select></label>
  <label>ค้นหา <input id="q" placeholder="PTT / gold" size="9"></label>
  <label><input type="checkbox" id="b2"> เฉพาะต่ำกว่า −2 SD</label>
 </div>
 <div id="cards" class="cards"></div>
-<div id="rank" class="wrap"></div><div id="watch" class="wrap hide"></div><div id="cons" class="wrap hide"></div>
+<div id="picks"></div>
+<div id="rank" class="wrap hide"></div><div id="watch" class="wrap hide"></div><div id="cons" class="wrap hide"></div>
 <div id="perf" class="hide"><div class="bar"><label>กลุ่ม <select id="pg"></select></label><span class="mu">ผลตอบแทนคิดจากราคาปิด (ไม่รวมปันผล) · ตัวกรองแถบบน (ค้นหา / −2 SD / ซื้อขายขั้นต่ำ / กลุ่มหุ้น) ใช้กับแท็บนี้ด้วย · ซื้อขายขั้นต่ำและกลุ่มหุ้นใช้กับหุ้นเท่านั้น</span></div><div id="perfTable" class="wrap"></div></div>
 <div id="det" class="hide"><div class="bar"><label>หุ้น/ดัชนี <select id="ds"></select></label><label>กราฟ <select id="dtf"><option value="W">Weekly</option><option value="M">Monthly</option></select></label><span class="mu">เลื่อนเมาส์ (หรือแตะ) บนกราฟเพื่อดูค่าราคา, เส้น LEOJEZ, RSI, Stochastic</span></div>
 <div class="grid2"><div class="pn" id="chart"></div><div class="pn" id="brk"></div></div></div>
 <script>
 const D=__DATA__;
-const $=id=>document.getElementById(id);let tab='rank',sortK='tot',sortDir=-1;
+const PK_=__PICKS__;
+const $=id=>document.getElementById(id);let tab='picks',sortK='tot',sortDir=-1;
 const PK=['1D','1W','1M','3M','6M','YTD','1Y','3Y','5Y'],PS={'1D':3,'1W':6,'1M':12,'3M':20,'6M':30,'YTD':40,'1Y':60,'3Y':100,'5Y':150};
 const lin=(x,a,b,max)=>x==null?null:Math.max(0,Math.min(max,(x-a)/(b-a)*max)); // a->0, b->max
 const f=(v,d=1)=>v==null||isNaN(v)?'–':(+v).toFixed(d);
 const fp=v=>v==null?'–':(v>0?'+':'')+(+v).toFixed(1)+'%';
 const ea=s=>String(s).replace(/&/g,'&amp;').replace(/"/g,'&quot;');
+const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const dstr=(n,mo)=>{const s=new Date(n*864e5).toISOString().slice(0,10);return mo?s.slice(0,7):s};
 const pc=(v,k)=>v==null?'<td class="num mu">–</td>':`<td class="num" style="background:${v>=0?'rgba(63,185,80,':'rgba(248,81,73,'}${Math.min(.6,.05+Math.abs(v)/PS[k]*.55).toFixed(2)})">${fp(v)}</td>`;
 const med=a=>{a=a.filter(v=>v!=null).sort((x,y)=>x-y);return a.length?(a.length%2?a[(a.length-1)/2]:(a[a.length/2-1]+a[a.length/2])/2):null};
+const minZ=(d,tf)=>{const a=[32,64].map(n=>d.ch[tf+n]?.z).filter(v=>v!=null);return a.length?Math.min(...a):null};
 function chOf(d,tf){return d.ch[tf+$('len').value]}
 function zSel(d){const zW=chOf(d,'W')?.z,zM=chOf(d,'M')?.z,m=$('tf').value;
  if(m=='W')return zW??null;if(m=='M')return zM??null;const a=[zW,zM].filter(v=>v!=null);return a.length?Math.min(...a):null}
@@ -264,13 +538,56 @@ function perfRows(){const q=$('q').value.trim().toUpperCase(),sec=$('sec').value
   const z=zSel(d);return!($('b2').checked&&!(z!=null&&z<=-2))}).map(d=>({...d,z:zSel(d)}))}
 function sortBy(a){const g=d=>{const v=sortK.split('.').reduce((o,k)=>o?.[k],d);return v==null?-1e9*sortDir*-1:v};return a.sort((x,y)=>{const A=g(x),B=g(y);return(A>B?1:A<B?-1:0)*sortDir})}
 function th(k,t){return`<th data-k="${k}">${t}${sortK==k?(sortDir<0?' ▼':' ▲'):''}</th>`}
-function render(){const all=data(),W={F:+$('wF').value,C:+$('wC').value,V:+$('wV').value,T:+$('wT').value,R:+$('wR').value};
+function bindGo(sel){document.querySelectorAll(sel).forEach(t=>t.onclick=()=>{$('ds').value=t.dataset.s;go('det')})}
+
+// ================= Picks =================
+function pkCard(p,i){const cfg=PK_.cfg,rk=['🥇','🥈','🥉','④','⑤'][i]||(i+1);
+ const bars='FCVTR'.split('').map(k=>`<div style="text-align:center"><small>${k}</small><br>${mb(p.cs[k],cfg.W[k])}</div>`).join('');
+ return`<div class="pc${p.relaxed?' rx':''}" data-s="${ea(p.s)}"><div class="ph"><div><span class="rk">${rk}</span> <b style="font-size:17px">${esc(p.s)}</b><br><small>${esc(p.name)} · ${esc(p.sector)}</small></div><div class="tot" style="background:${col(p.score)}">${p.score.toFixed(0)}</div></div>
+ <div>${p.relaxed?'<span class="sig s2">ผ่อนเกณฑ์ −1.5 SD</span>':'<span class="sig s4">หลุด −2 SD</span>'} ${p.rv?'<span class="sig s1">✔ กลับตัว</span>':'<span class="sig s5">ยังไม่กลับตัว</span>'} <span class="chip" style="background:#21262d">ราคา ${f(p.price,2)}</span></div>
+ <ul>${p.reasons.map(t=>`<li>${esc(t)}</li>`).join('')}</ul>${p.cautions.length?`<ul class="cw">${p.cautions.map(t=>`<li>⚠ ${esc(t)}</li>`).join('')}</ul>`:''}
+ <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:4px;margin-top:auto">${bars}</div></div>`}
+function pkBlock(B,icon,title){const cfg=PK_.cfg,ex=Object.entries(B.excl||{}).filter(([k,v])=>v>0).map(([k,v])=>`${k} ${v}`).join(' · ');
+ let h=`<div class="ptitle"><h2>${icon} ${title}</h2><span class="pill">${esc(B.label)}</span>${B.range?`<span class="pill">${esc(B.range)}</span>`:''}<small>ข้อมูลปิด ณ ${esc(PK_.asof_th)}</small></div>`;
+ h+=`<div class="note" style="margin-bottom:8px">หุ้นที่หลุด −2 SD ${B.n_strict} ตัว · อยู่ช่วง −2 ถึง −1.5 SD อีก ${B.n_relax} ตัว → ผ่านเกณฑ์ ${B.n_ok} ตัว${ex?' · ตัดสิทธิ์: '+ex:''}</div>`;
+ if(!B.picks.length)return h+'<div class="pn">ไม่มีหุ้นผ่านเกณฑ์รอบนี้ — รอดีกว่าฝืนเลือก</div>';
+ h+=`<div class="pk">${B.picks.map(pkCard).join('')}</div>`;
+ const nr=B.picks.filter(p=>p.relaxed).length;
+ if(B.picks.length<cfg.n)h+=`<div class="note" style="margin-top:6px">ได้เพียง ${B.picks.length} ตัว — ไม่ฝืนเติมให้ครบ ${cfg.n}</div>`;
+ if(nr)h+=`<div class="note" style="margin-top:6px">⚠ ${nr} ตัว (กรอบประ) เป็นการผ่อนเกณฑ์จาก −2 SD เป็น −1.5 SD เพราะตัวที่หลุด −2 SD จริงและผ่านเกณฑ์มีไม่ครบ ${cfg.n}</div>`;
+ return h}
+function assetStrip(){const L=D.filter(d=>d.kind=='asset').map(d=>{const zw=minZ(d,'W'),zm=minZ(d,'M');return{d,zw,zm,z:Math.min(zw==null?99:zw,zm==null?99:zm)}}).filter(x=>x.z<=-2).sort((a,b)=>a.z-b.z);
+ const h=`<div class="ptitle"><h2>🌍 ดัชนี/สินทรัพย์ที่หลุด −2 SD</h2><small>ไม่มีคะแนน F/C/V · ดูเฉพาะเทคนิค (z ต่ำสุดจาก length 32 และ 64)</small></div>`;
+ if(!L.length)return h+'<div class="pn">ตอนนี้ไม่มีดัชนี/สินทรัพย์ใดหลุด −2 SD</div>';
+ return h+'<div class="wrap"><table><tr><th>ชื่อ</th><th>กลุ่ม</th><th>ราคา</th><th>z W</th><th>z M</th><th>RSI W</th><th>Stoch W</th><th>1M</th><th>YTD</th></tr>'+L.map(x=>{const d=x.d;return`<tr class="cl" data-s="${ea(d.s)}"><td><b>${esc(d.s)}</b><br><small>${esc(d.name)}</small></td><td><small>${esc(d.grp)}</small></td><td class="num">${f(d.price,2)}</td><td>${zc(x.zw)}</td><td>${zc(x.zm)}</td><td class="num">${f(d.rsiW,0)}</td><td class="num">${f(d.kW,0)}/${f(d.dW,0)}</td>${pc(d.perf?.['1M'],'1M')}${pc(d.perf?.YTD,'YTD')}</tr>`}).join('')+'</table></div>'}
+function histTable(typ,title){const H=(PK_.hist||{})[typ]||[];
+ const h=`<div class="ptitle"><h3 style="margin:0">📈 ผลของ ${title} ย้อนหลัง</h3><small>ราคาปิดวันที่ประกาศ pick ครั้งแรกของช่วงนั้น → ราคาล่าสุด · เฉลี่ยเท่ากันทุกตัว · ไม่รวมปันผล</small></div>`;
+ if(!H.length)return h+'<div class="pn mu">ยังไม่มีประวัติ — เริ่มสะสมตั้งแต่รอบนี้ และจะเห็นผลเมื่อสคริปต์รันรอบถัดไป</div>';
+ const c=v=>v==null?'mu':v>=0?'g':'r';
+ return h+'<div class="wrap"><table><tr><th>ช่วง</th><th>ประกาศเมื่อ</th><th>Pick (ผลตอบแทนถึงตอนนี้)</th><th>เฉลี่ย</th><th>SET Index</th><th>ส่วนต่าง</th></tr>'+H.map(r=>`<tr><td><b>${esc(r.label)}</b>${r.cur?' <span class="sig s3">ปัจจุบัน</span>':''}</td><td>${esc(r.first_th)}</td><td>${r.picks.map(p=>`<span class="chip" style="background:#21262d;margin:1px">${esc(p.s)}${p.relaxed?'*':''} <b class="${c(p.ret)}">${fp(p.ret)}</b></span>`).join('')}</td><td class="num"><b class="${c(r.avg)}">${fp(r.avg)}</b></td><td class="num">${fp(r.bench)}</td><td class="num"><b class="${c(r.excess)}">${fp(r.excess)}</b></td></tr>`).join('')+'</table></div><div class="note">* = ผ่อนเกณฑ์ −1.5 SD</div>'}
+function renderPicks(){const el=$('picks');
+ if(!PK_||!PK_.week){el.innerHTML='<div class="pn">ไม่มีข้อมูล Picks</div>';return}
+ const c=PK_.cfg;
+ el.innerHTML=`<div class="note">Pick = หุ้นที่ผ่านเกณฑ์ของระบบ ไม่ใช่คำแนะนำให้ซื้อ · ตรวจกราฟ ข่าว และงบก่อนตัดสินใจ · คลิกการ์ดเพื่อดูรายละเอียด</div>`+
+  pkBlock(PK_.week,'⭐','Pick of the Week')+pkBlock(PK_.month,'🌙','Pick of the Month')+assetStrip()+histTable('W','Pick of the Week')+histTable('M','Pick of the Month')+
+  `<details style="margin-top:16px"><summary class="mu" style="cursor:pointer">เกณฑ์ของ Pick</summary><ul class="note" style="line-height:1.7">
+  <li>เฉพาะหุ้น · ราคาต่ำกว่าเส้น −2 SD ของ LEOJEZ (ใช้ z ต่ำสุดระหว่าง length 32 และ 64) · แถว Week ดูกราฟ Weekly, แถว Month ดูกราฟ Monthly</li>
+  <li>ถ้าหุ้นที่หลุด −2 SD และผ่านเกณฑ์มีไม่ครบ ${c.n} ตัว ผ่อนเป็น −1.5 SD และติดป้าย “ผ่อนเกณฑ์” (กรอบประ) · ถ้ายังไม่ครบ แสดงเท่าที่มี ไม่ฝืนเติม</li>
+  <li>ตัดสิทธิ์ถ้า: ซื้อขายเฉลี่ยน้อยกว่า ${c.min_turn} ล้านบาท/วัน · ข้อมูลครบน้อยกว่า ${c.min_cov}% · ไม่มี consensus (ไม่มีเป้าราคา หรือนักวิเคราะห์น้อยกว่า ${c.min_analysts} คน) · กำไรสุทธิย้อนหลังติดลบหรือไม่มีข้อมูลกำไร · คะแนนรวมต่ำกว่า ${c.min_score}</li>
+  <li>คะแนนรวมใช้สูตรเดียวกับแท็บ Ranking แต่ใช้น้ำหนักคงที่ F${c.W.F}/C${c.W.C}/V${c.W.V}/T${c.W.T}/R${c.W.R} ไม่ตามช่องน้ำหนักในแท็บอื่น · เรียงตามคะแนน โดยตัวที่หลุด −2 SD จริงมาก่อนตัวที่ผ่อนเกณฑ์</li>
+  <li>ป้าย “กลับตัว” = Stochastic %K ตัดขึ้นเหนือ %D หรือ RSI กำลังขึ้นจากต่ำกว่า 50 (Weekly สำหรับแถว Week, Monthly สำหรับแถว Month) ใช้เป็นข้อมูลประกอบ ไม่ได้เป็นเงื่อนไขตัดสิทธิ์</li>
+  <li>ประวัติเก็บจากทุกรอบที่สคริปต์รัน (ไฟล์ picks_history.csv) ผลตอบแทนคิดจากราคาปิดวันที่ประกาศครั้งแรกของสัปดาห์/เดือนนั้น</li></ul></details>`;
+ bindGo('#picks [data-s]')}
+
+function render(){
+ if(tab=='picks'){$('cards').innerHTML='';renderPicks();return}
+ const all=data(),W={F:+$('wF').value,C:+$('wC').value,V:+$('wV').value,T:+$('wT').value,R:+$('wR').value};
  const nS=D.filter(d=>d.kind=='stock').length;
  if(tab=='perf'){const pr=perfRows(),m=k=>med(pr.map(d=>d.perf?.[k])),pos=pr.filter(d=>d.perf?.YTD>0).length;
   $('cards').innerHTML=`<div class="card"><small>แสดง (จาก ${D.length})</small><b>${pr.length}</b></div><div class="card"><small>ค่ากลาง 1M</small><b>${fp(m('1M'))}</b></div><div class="card"><small>ค่ากลาง YTD</small><b>${fp(m('YTD'))}</b></div><div class="card"><small>ค่ากลาง 1Y</small><b>${fp(m('1Y'))}</b></div><div class="card"><small>ราคาบวกใน YTD</small><b class="g">${pos}</b></div>`;
   const P=sortBy(pr);
   $('perfTable').innerHTML=`<table><tr><th>#</th>${th('s','ชื่อ')}${th('grp','กลุ่ม')}${th('price','ราคา')}${PK.map(k=>th('perf.'+k,k)).join('')}${th('perf.hi52','จาก High 52W')}${th('perf.pos52','ช่วง 52W (ต่ำ→สูง)')}${th('z','z LEOJEZ')}</tr>`+
-  P.map((d,i)=>`<tr class="cl" data-s="${ea(d.s)}"><td>${i+1}</td><td><b>${d.s}</b>${d.kind=='asset'?`<br><small>${d.name}</small>`:`<br><small>${d.name}</small>`}</td><td><small>${d.grp}</small></td><td class="num">${f(d.price,2)}</td>${PK.map(k=>pc(d.perf?.[k],k)).join('')}
+  P.map((d,i)=>`<tr class="cl" data-s="${ea(d.s)}"><td>${i+1}</td><td><b>${esc(d.s)}</b><br><small>${esc(d.name)}</small></td><td><small>${esc(d.grp)}</small></td><td class="num">${f(d.price,2)}</td>${PK.map(k=>pc(d.perf?.[k],k)).join('')}
   <td class="num ${d.perf?.hi52<-20?'r':''}">${fp(d.perf?.hi52)}</td><td>${d.perf?.pos52==null?'<small>N/A</small>':mb(d.perf.pos52*100,100)}</td><td>${zc(d.z)}</td></tr>`).join('')+'</table>'}
  else{
  const c=s=>all.filter(d=>d.sig[0].startsWith(s)).length,b2=all.filter(d=>d.z!=null&&d.z<=-2).length;
@@ -279,23 +596,23 @@ function render(){const all=data(),W={F:+$('wF').value,C:+$('wC').value,V:+$('wV
  <div class="card"><small>Watch: รอย่อ</small><b style="color:var(--b)">${c('Watch: รอย')}</b></div><div class="card"><small>Avoid</small><b class="r">${c('Avoid')}</b></div>`}
  const a=sortBy(all),L=$('len').value;
  if(tab=='rank')$('rank').innerHTML=`<table><tr><th>#</th>${th('s','หุ้น')}${th('price','ราคา')}${th('tot','คะแนนรวม')}${th('cs.F','F '+W.F)}${th('cs.C','C '+W.C)}${th('cs.V','V '+W.V)}${th('cs.T','T '+W.T)}${th('cs.R','R '+W.R)}${th('m.up','Upside')}${th('m.pe','P/E')}${th('z','z ที่เลือก')}${th('rsiW','RSI W')}${th('kW','Stoch W')}${th('perf.1M','1M')}${th('perf.YTD','YTD')}${th('perf.1Y','1Y')}${th('cov','ข้อมูล')}<th>สัญญาณ</th></tr>`+
- a.map((d,i)=>`<tr class="cl" data-s="${ea(d.s)}"><td>${i+1}</td><td><b>${d.s}</b><br><small>${d.sector}</small></td><td class="num">${f(d.price,2)}</td>
+ a.map((d,i)=>`<tr class="cl" data-s="${ea(d.s)}"><td>${i+1}</td><td><b>${esc(d.s)}</b><br><small>${esc(d.sector)}</small></td><td class="num">${f(d.price,2)}</td>
  <td><div class="tot" style="background:${col(d.tot)}">${d.tot.toFixed(0)}</div></td>${'FCVTR'.split('').map(k=>`<td>${mb(d.cs[k],W[k])}</td>`).join('')}
  <td class="num ${d.m.up>0?'g':'r'}">${d.m.up==null?'–':(d.m.up>0?'+':'')+d.m.up.toFixed(0)+'%'}</td><td class="num">${f(d.m.pe)}</td><td>${zc(d.z)}</td>
  <td class="num">${f(d.rsiW,0)}</td><td class="num">${f(d.kW,0)}/${f(d.dW,0)}${d.m.cross?' <span class="g">↑</span>':''}</td>${pc(d.perf?.['1M'],'1M')}${pc(d.perf?.YTD,'YTD')}${pc(d.perf?.['1Y'],'1Y')}<td class="num"><small>${d.cov.toFixed(0)}%</small></td><td><span class="sig ${d.sig[1]}">${d.sig[0]}</span></td></tr>`).join('')+'</table>';
  if(tab=='watch'){const w=sortBy(all.filter(d=>d.z!=null&&d.z<=-1));
   $('watch').innerHTML=`<p class="mu">หุ้นที่ราคาต่ำกว่า −1 SD (ตาม Timeframe ที่เลือก) · ระยะห่าง = ราคาปัจจุบันเทียบเส้น −2 SD (ติดลบ = หลุดเส้นแล้ว) · Length ${L}</p><table><tr>${th('s','หุ้น')}${th('price','ราคา')}${th('z','z ที่เลือก')}<th>W32</th><th>W64</th><th>M32</th><th>M64</th><th>−2SD W</th><th>ห่าง W</th><th>−2SD M</th><th>ห่าง M</th>${th('rsiW','RSI W')}${th('kW','Stoch W')}<th>กลับตัว?</th>${th('q','คุณภาพ F+C+V')}${th('tot','คะแนนรวม')}<th>สัญญาณ</th></tr>`+
   w.map(d=>{const cw=chOf(d,'W'),cm=chOf(d,'M'),lw=cw?cw.mid-2*cw.std:null,lm=cm?cm.mid-2*cm.std:null,ds=l=>l==null?'–':((d.price/l-1)*100).toFixed(1)+'%';
-  return`<tr class="cl" data-s="${ea(d.s)}"><td><b>${d.s}</b></td><td class="num">${f(d.price,2)}</td><td>${zc(d.z)}</td>${['W32','W64','M32','M64'].map(k=>`<td>${zc(d.ch[k]?.z)}</td>`).join('')}
+  return`<tr class="cl" data-s="${ea(d.s)}"><td><b>${esc(d.s)}</b></td><td class="num">${f(d.price,2)}</td><td>${zc(d.z)}</td>${['W32','W64','M32','M64'].map(k=>`<td>${zc(d.ch[k]?.z)}</td>`).join('')}
   <td class="num">${f(lw,2)}</td><td class="num">${ds(lw)}</td><td class="num">${f(lm,2)}</td><td class="num">${ds(lm)}</td><td class="num">${f(d.rsiW,0)}</td><td class="num">${f(d.kW,0)}/${f(d.dW,0)}</td>
   <td>${d.rv?'<span class="g">✔ มีสัญญาณ</span>':'<span class="mu">ยังไม่มี</span>'}</td><td class="num">${(d.q*100).toFixed(0)}%</td><td><div class="tot" style="background:${col(d.tot)}">${d.tot.toFixed(0)}</div></td><td><span class="sig ${d.sig[1]}">${d.sig[0]}</span></td></tr>`}).join('')+'</table>'}
  if(tab=='cons')$('cons').innerHTML=`<p class="mu">Consensus จาก Yahoo Finance · Revision = EPS ปีหน้าเทียบ 90 วันก่อน (ถ้ามี) หรือเป้าราคาเทียบการรันครั้งก่อน ≥25 วัน</p><table><tr>${th('s','หุ้น')}${th('price','ราคา')}${th('tgt','เป้าเฉลี่ย')}${th('tgtHi','สูงสุด')}${th('tgtLo','ต่ำสุด')}${th('m.up','Upside')}${th('nAn','นักวิเคราะห์')}${th('rec','Rec mean')}${th('epsRev','EPS rev 90d')}${th('tgtChg','เป้าเปลี่ยน')}${th('feps','Fwd EPS')}${th('fpe','Fwd P/E')}${th('cs.C','คะแนน C')}</tr>`+
-  a.map(d=>`<tr class="cl" data-s="${ea(d.s)}"><td><b>${d.s}</b></td><td class="num">${f(d.price,2)}</td><td class="num">${f(d.tgt,2)}</td><td class="num">${f(d.tgtHi,2)}</td><td class="num">${f(d.tgtLo,2)}</td>
-  <td class="num ${d.m.up>0?'g':'r'}">${d.m.up==null?'–':d.m.up.toFixed(1)+'%'}</td><td class="num">${f(d.nAn,0)}</td><td class="num">${f(d.rec,2)} <small>${d.recKey||''}</small></td>
+  a.map(d=>`<tr class="cl" data-s="${ea(d.s)}"><td><b>${esc(d.s)}</b></td><td class="num">${f(d.price,2)}</td><td class="num">${f(d.tgt,2)}</td><td class="num">${f(d.tgtHi,2)}</td><td class="num">${f(d.tgtLo,2)}</td>
+  <td class="num ${d.m.up>0?'g':'r'}">${d.m.up==null?'–':d.m.up.toFixed(1)+'%'}</td><td class="num">${f(d.nAn,0)}</td><td class="num">${f(d.rec,2)} <small>${esc(d.recKey||'')}</small></td>
   <td class="num ${d.epsRev>0?'g':d.epsRev<0?'r':''}">${f(d.epsRev)}</td><td class="num">${f(d.tgtChg)}</td><td class="num">${f(d.feps,2)}</td><td class="num">${f(d.fpe)}</td><td>${mb(d.cs.C,W.C)}</td></tr>`).join('')+'</table>';
  if(tab=='det')detail();
  document.querySelectorAll('th[data-k]').forEach(t=>t.onclick=()=>{const k=t.dataset.k;sortDir=sortK==k?-sortDir:-1;sortK=k;render()});
- document.querySelectorAll('tr.cl').forEach(t=>t.onclick=()=>{$('ds').value=t.dataset.s;go('det')})}
+ bindGo('tr.cl')}
 function poly(xs,ys,X,Y,c,w=1.5,dash=''){const p=xs.map((x,i)=>ys[i]==null?null:`${X(x).toFixed(1)},${Y(ys[i]).toFixed(1)}`).filter(Boolean).join(' ');return`<polyline points="${p}" fill="none" stroke="${c}" stroke-width="${w}" ${dash?`stroke-dasharray="${dash}"`:''}/>`}
 function detail(){const raw=D.find(x=>x.s==$('ds').value)||D[0],isA=raw.kind=='asset',d=isA?{...raw,z:zSel(raw)}:score(raw),tf=$('dtf').value,mo=tf=='M',n=+$('len').value,ser=mo?d.sM:d.sW,dts=mo?d.dM_:d.dW_,ch=d.ch[tf+n];
  const N=Math.min(ser.length,n+25),s=ser.slice(-N),dd=dts.slice(-N),xs=s.map((_,i)=>i),Wd=760,H=300,P=44,PW=Wd-P-60,hh=90;
@@ -311,7 +628,7 @@ function detail(){const raw=D.find(x=>x.s==$('ds').value)||D[0],isA=raw.kind=='a
   const pane=(t,arr,dots)=>`<svg viewBox="0 0 ${Wd} ${hh}" width="100%"><text x="2" y="12">${t}</text>${[20,30,70,80].map(v=>`<line x1="${P}" x2="${Wd-60}" y1="${Yo(v)}" y2="${Yo(v)}" stroke="#30363d" stroke-dasharray="3 3"/>`).join('')}${arr.map(([a,c])=>poly(xs,a,X,Yo,c,1.5)).join('')}${cur(hh)}${dots.map(([k,c])=>`<circle class="dt" data-k="${k}" r="3.5" fill="${c}" style="display:none"/>`).join('')}${ov(hh)}</svg>`;
   o=pane('RSI 14',[[rr,'#d2a8ff']],[['r','#d2a8ff']])+pane('Stoch 14,3,3  (%K น้ำเงิน · %D ส้ม)',[[kk,'#58a6ff'],[dl,'#f0883e']],[['k','#58a6ff'],['d','#f0883e']])}
  const pf=d.perf||{},strip='<div class="pstrip">'+PK.map(k=>`<span class="chip" style="background:#21262d">${k} <b class="${pf[k]==null?'mu':pf[k]>=0?'g':'r'}">${fp(pf[k])}</b></span>`).join('')+`<span class="chip" style="background:#21262d">จาก High 52W <b class="${pf.hi52<-20?'r':''}">${fp(pf.hi52)}</b></span></div>`;
- $('chart').innerHTML=`<h3 style="margin:0">${d.s} <small>${d.name} · ${d.sector}</small></h3><div class="mu">ราคา ${f(d.price,2)} · ${mo?'Monthly':'Weekly'} length ${n} · z = ${ch?f(ch.z,2):'–'} SD · Pearson R ${ch?f(ch.r,2):'–'} · เทรนด์ ${ch?f(ch.trend,2):'–'}%/แท่ง</div>`+strip+(ch?'':'<p class="r">ข้อมูลไม่พอสำหรับ length นี้</p>')+g+o+'<div id="tip" class="tip"></div>';
+ $('chart').innerHTML=`<h3 style="margin:0">${esc(d.s)} <small>${esc(d.name)} · ${esc(d.sector)}</small></h3><div class="mu">ราคา ${f(d.price,2)} · ${mo?'Monthly':'Weekly'} length ${n} · z = ${ch?f(ch.z,2):'–'} SD · Pearson R ${ch?f(ch.r,2):'–'} · เทรนด์ ${ch?f(ch.trend,2):'–'}%/แท่ง</div>`+strip+(ch?'':'<p class="r">ข้อมูลไม่พอสำหรับ length นี้</p>')+g+o+'<div id="tip" class="tip"></div>';
  // ---- hover / touch: crosshair ทุกกราฟ + tooltip ----
  const root=$('chart'),tip=$('tip');
  const tipHTML=i=>{const r=(l,v,c)=>`<tr><td style="color:${c||'#8b949e'}">${l}</td><td>${v}</td></tr>`,age=N-1-i;
@@ -328,14 +645,15 @@ function detail(){const raw=D.find(x=>x.s==$('ds').value)||D[0],isA=raw.kind=='a
   let lx=e.clientX-cb.left+16;if(lx+w>cb.width)lx=e.clientX-cb.left-w-16;tip.style.left=Math.max(0,lx)+'px';tip.style.top=Math.max(0,e.clientY-cb.top-20)+'px'};
  root.querySelectorAll('.ov').forEach(el=>{el.addEventListener('pointermove',move);el.addEventListener('pointerdown',move);el.addEventListener('pointerleave',unmark)});
  if(isA){const row=(k,v)=>`<tr><td>${k}</td><td class="num">${v}</td></tr>`,lv=(c)=>c?c.mid-2*c.std:null,dist=(c)=>{const l=lv(c);return l?((d.price/l-1)*100).toFixed(1)+'%':'–'};
-  $('brk').innerHTML=`<h4 style="margin:0 0 6px">${d.grp}</h4><p class="mu" style="margin:0 0 8px">ดัชนี/สินทรัพย์ไม่มีคะแนน F/C/V/R แสดงเฉพาะ LEOJEZ, RSI, Stochastic และผลตอบแทน</p><table>`+
+  $('brk').innerHTML=`<h4 style="margin:0 0 6px">${esc(d.grp)}</h4><p class="mu" style="margin:0 0 8px">ดัชนี/สินทรัพย์ไม่มีคะแนน F/C/V/R แสดงเฉพาะ LEOJEZ, RSI, Stochastic และผลตอบแทน</p><table>`+
    row('z W32',zc(d.ch.W32?.z))+row('z W64',zc(d.ch.W64?.z))+row('z M32',zc(d.ch.M32?.z))+row('z M64',zc(d.ch.M64?.z))+
    row('−2SD Weekly ('+n+')',f(lv(d.ch['W'+n]),2)+' · ห่าง '+dist(d.ch['W'+n]))+row('−2SD Monthly ('+n+')',f(lv(d.ch['M'+n]),2)+' · ห่าง '+dist(d.ch['M'+n]))+
    row('RSI Weekly',f(d.rsiW,1))+row('Stoch Weekly %K/%D',f(d.kW,1)+' / '+f(d.dW,1))+row('RSI Monthly',f(d.rsiM,1))+'</table>';return}
  const W={F:+$('wF').value,C:+$('wC').value,V:+$('wV').value,T:+$('wT').value,R:+$('wR').value},nm={F:'Fundamental',C:'Consensus',V:'Valuation',T:'Technical',R:'Risk/Liquidity'};
  $('brk').innerHTML=`<div style="display:flex;gap:10px;align-items:center"><div class="tot" style="background:${col(d.tot)};font-size:28px;width:80px">${d.tot.toFixed(0)}</div><div><span class="sig ${d.sig[1]}">${d.sig[0]}</span><br><small>ข้อมูลครบ ${d.cov.toFixed(0)}% · คุณภาพ F+C+V ${(d.q*100).toFixed(0)}%</small></div></div>`+
  'FCVTR'.split('').map(k=>`<h4 style="margin:12px 0 4px">${nm[k]} <span class="mu">${d.cs[k]==null?'N/A':d.cs[k].toFixed(1)+' / '+W[k]}</span></h4><table>`+d.m[k].map(x=>`<tr><td>${x.name}<br><small>${x.txt}</small></td><td class="num">${x.val==null?'N/A':f(x.val,2)}</td><td class="num">${x.pts==null?'<small>ข้าม</small>':x.pts.toFixed(1)+'/'+x.max}</td></tr>`).join('')+'</table>').join('')}
-function go(t){tab=t;document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('on',b.dataset.t==t));['rank','watch','cons','perf','det'].forEach(x=>$(x).classList.toggle('hide',x!=t));
+function go(t){tab=t;document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('on',b.dataset.t==t));['picks','rank','watch','cons','perf','det'].forEach(x=>$(x).classList.toggle('hide',x!=t));
+ $('bar').classList.toggle('hide',t=='picks');
  if(t=='watch'&&sortK=='tot'){sortK='z';sortDir=1}if(t=='perf'&&(sortK=='tot'||sortK=='z')){sortK='perf.YTD';sortDir=-1}render()}
 const hasA=D.some(d=>d.kind=='asset');if(!hasA)$('hA').style.display='none';
 [...new Set(D.filter(d=>d.kind=='stock').map(d=>d.sector))].sort().forEach(s=>$('sec').add(new Option(s,s)));
@@ -343,7 +661,7 @@ $('pg').add(new Option('ทั้งหมด',''));[...new Set(D.map(d=>d.grp))
 [...D].sort((a,b)=>(a.kind=='asset'?0:1)-(b.kind=='asset'?0:1)||a.s.localeCompare(b.s)).forEach(d=>$('ds').add(new Option(d.kind=='asset'?d.s+' · '+d.name:d.s,d.s)));
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>go(b.dataset.t));
 ['len','tf','wF','wC','wV','wT','wR','minT','sec','q','b2','ds','dtf','pg'].forEach(i=>{$(i).oninput=render;$(i).onchange=render});
-render();
+go('picks');
 </script></html>
 """
 
@@ -361,7 +679,7 @@ if yf.Ticker("PTT.BK").history(period="5d").empty:
 hist_file = "consensus_history.csv"
 hist = pd.read_csv(hist_file) if os.path.exists(hist_file) else pd.DataFrame(columns=["date", "s", "target", "feps"])
 today = dt.date.today().isoformat()
-rows, snaps, failed = [], [], []
+rows, snaps, failed, last_days = [], [], [], []
 
 for idx, (s, ysym, kind, aname, grp) in enumerate(ITEMS, 1):
     try:
@@ -373,6 +691,8 @@ for idx, (s, ysym, kind, aname, grp) in enumerate(ITEMS, 1):
             failed.append(s); print(f"no data {s} [{ysym}] ({idx}/{len(ITEMS)})"); continue
         px = px_series(Dd)
         price = float(px.iloc[-1])
+        if isstock:
+            last_days.append(px.index[-1].date())
         info = {}
         if isstock:
             try: info = t.info or {}
@@ -386,8 +706,12 @@ for idx, (s, ysym, kind, aname, grp) in enumerate(ITEMS, 1):
                 ch = leojez(df["Close"].values, n) if len(df) else None
                 tech[f"{tf}{n}"] = {k: nz(v) for k, v in ch.items()} if ch else None
         rw = rsi(W["Close"].values)
-        rm = rsi(M["Close"].values) if len(M) > 2 else np.array([np.nan])
         kW, dW = stoch(W["Close"].values, W["High"].values, W["Low"].values)
+        if len(M) >= 2:
+            rm = rsi(M["Close"].values) if len(M) > 2 else np.array([np.nan, np.nan])
+            kM, dM = stoch(M["Close"].values, M["High"].values, M["Low"].values)
+        else:
+            rm = kM = dM = np.array([np.nan, np.nan])
         vol20 = W["Volume"].iloc[-21:-1].mean()
         turn = float((Dd["Close"] * Dd["Volume"]).tail(60).mean() / 1e6) if isstock else None     # ล้านบาท/วัน
         wret = W["Close"].pct_change().tail(52)
@@ -435,8 +759,9 @@ for idx, (s, ysym, kind, aname, grp) in enumerate(ITEMS, 1):
             de=g("debtToEquity"), fpe=g("forwardPE"), tpe=g("trailingPE"), pbv=g("priceToBook"),
             dy=nz(dy12, 2), feps=feps, teps=g("trailingEps"),
             # technical
-            ch=tech, rsiW=nz(rw[-1], 2), rsiWp=nz(rw[-2], 2), rsiM=nz(rm[-1], 2),
+            ch=tech, rsiW=nz(rw[-1], 2), rsiWp=nz(rw[-2], 2), rsiM=nz(rm[-1], 2), rsiMp=nz(rm[-2], 2),
             kW=nz(kW[-1], 2), dW=nz(dW[-1], 2), kWp=nz(kW[-2], 2), dWp=nz(dW[-2], 2),
+            kM=nz(kM[-1], 2), dM=nz(dM[-1], 2), kMp=nz(kM[-2], 2), dMp=nz(dM[-2], 2),
             volR=nz(W["Volume"].iloc[-1] / vol20 if vol20 else None, 2), upWk=bool(W["Close"].iloc[-1] >= W["Close"].iloc[-2]),
             turn=nz(turn, 1), vola=nz(vola, 1),
             # series สำหรับกราฟ (วันที่เก็บเป็นเลขวัน นับจาก 1970-01-01 เพื่อลดขนาดไฟล์)
@@ -453,7 +778,22 @@ if not rows:
     sys.exit("ไม่ได้ข้อมูลเลย")
 
 if snaps:
-    pd.concat([hist, pd.DataFrame(snaps)]).drop_duplicates(["date", "s"], keep="last").to_csv(hist_file, index=False)
+    snap_df = pd.DataFrame(snaps)
+    (snap_df if hist.empty else pd.concat([hist, snap_df])).drop_duplicates(["date", "s"], keep="last").to_csv(hist_file, index=False)
+
+# ---------------- Picks ----------------
+stock_rows = [r for r in rows if r["kind"] == "stock"]
+asof = max(last_days) if last_days else dt.date.today()
+PICKS = build_picks(stock_rows, asof)
+bench_now = next((r["price"] for r in rows if r["s"] == "SETIDX"), None)
+update_picks_history(PICKS, bench_now)
+PICKS["hist"] = build_hist({r["s"]: r["price"] for r in stock_rows}, bench_now,
+                           {"W": PICKS["week"]["key"], "M": PICKS["month"]["key"]})
+for blk, nm in (("week", "Pick of the Week"), ("month", "Pick of the Month")):
+    B = PICKS[blk]
+    print(f"\n{nm} [{B['label']}] หลุด -2SD {B['n_strict']} ตัว (+{B['n_relax']} ช่วง -2..-1.5) ผ่านเกณฑ์ {B['n_ok']} ตัว ตัดสิทธิ์ {B['excl']}")
+    for i, p in enumerate(B["picks"], 1):
+        print(f"  {i}. {p['s']:8s} คะแนน {p['score']:.0f}  z {p['z']:.2f}{'  (ผ่อนเกณฑ์)' if p['relaxed'] else ''}")
 
 # ---------------- Excel ----------------
 flat = []
@@ -479,8 +819,9 @@ for r in rows:
                   + "  ".join(f"-{k}SD {ch['mid'] - k * ch['std']:.3f}" for k in DEVS)
                   + f"  +1SD {ch['mid'] + ch['std']:.3f}  +2SD {ch['mid'] + 2 * ch['std']:.3f}")
 
-n_stock = sum(r["kind"] == "stock" for r in rows)
-html = TEMPLATE.replace("__DATA__", json.dumps(rows, ensure_ascii=False, separators=(",", ":"))) \
+n_stock = len(stock_rows)
+dumps = lambda o: json.dumps(o, ensure_ascii=False, separators=(",", ":"), default=float)
+html = TEMPLATE.replace("__DATA__", dumps(rows)).replace("__PICKS__", dumps(PICKS)) \
                .replace("__N__", str(n_stock)).replace("__NA__", str(len(rows) - n_stock)).replace("__DATE__", today)
 open("stock_dashboard.html", "w", encoding="utf-8").write(html)
 bad_assets = [f for f in failed if f in asset_labels]
