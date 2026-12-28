@@ -1,0 +1,36 @@
+# ดัชนี / สินทรัพย์ที่ต้องการติดตาม  (คอมเมนต์ด้วย #)
+# รูปแบบ:  ชื่อที่แสดง,Yahoo symbol,ชื่อเต็ม,กลุ่ม
+# เพิ่ม/ลบ/แก้ symbol ได้เอง  ค้นหา symbol ได้ที่ finance.yahoo.com
+# ถ้าชื่อมีเครื่องหมายคอมมา ให้ใส่เครื่องหมายคำพูดครอบ เช่น "A, B"
+# ไฟล์นี้แยกจาก tickers.txt เพื่อไม่ให้ถูก update_tickers.py เขียนทับ
+# MSCI ใช้ ETF ของ iShares เป็นตัวแทนดัชนี (ราคา USD, ไม่ใช่ตัวดัชนีโดยตรง)
+SP500,^GSPC,S&P 500,ดัชนีสหรัฐ
+NDX100,^NDX,Nasdaq 100,ดัชนีสหรัฐ
+DJI,^DJI,Dow Jones Industrial Average,ดัชนีสหรัฐ
+RUT2000,^RUT,Russell 2000,ดัชนีสหรัฐ
+CSI300,000300.SS,CSI 300 (จีน),ดัชนีเอเชีย-แปซิฟิก
+SSEC,000001.SS,Shanghai Composite,ดัชนีเอเชีย-แปซิฟิก
+HSI,^HSI,Hang Seng (ฮ่องกง),ดัชนีเอเชีย-แปซิฟิก
+NIFTY50,^NSEI,Nifty 50 (อินเดีย),ดัชนีเอเชีย-แปซิฟิก
+SENSEX,^BSESN,BSE Sensex (อินเดีย),ดัชนีเอเชีย-แปซิฟิก
+NIKKEI225,^N225,Nikkei 225 (ญี่ปุ่น),ดัชนีเอเชีย-แปซิฟิก
+KOSPI,^KS11,KOSPI (เกาหลีใต้),ดัชนีเอเชีย-แปซิฟิก
+TAIEX,^TWII,TAIEX (ไต้หวัน),ดัชนีเอเชีย-แปซิฟิก
+STI,^STI,Straits Times (สิงคโปร์),ดัชนีเอเชีย-แปซิฟิก
+ASX200,^AXJO,S&P/ASX 200 (ออสเตรเลีย),ดัชนีเอเชีย-แปซิฟิก
+SETIDX,^SET.BK,SET Index (ไทย),ดัชนีเอเชีย-แปซิฟิก
+FTSE100,^FTSE,FTSE 100 (อังกฤษ),ดัชนียุโรป
+DAX,^GDAXI,DAX (เยอรมนี),ดัชนียุโรป
+CAC40,^FCHI,CAC 40 (ฝรั่งเศส),ดัชนียุโรป
+STOXX50,^STOXX50E,Euro Stoxx 50,ดัชนียุโรป
+MSCI-WORLD,URTH,iShares MSCI World ETF (แทน MSCI World),MSCI (ใช้ ETF แทนดัชนี)
+MSCI-ACWI,ACWI,iShares MSCI ACWI ETF (แทน MSCI ACWI),MSCI (ใช้ ETF แทนดัชนี)
+MSCI-EM,EEM,iShares MSCI Emerging Markets ETF (แทน MSCI EM),MSCI (ใช้ ETF แทนดัชนี)
+GOLD,GC=F,ทองคำ (Gold futures USD/oz),สินค้าโภคภัณฑ์
+SILVER,SI=F,เงิน (Silver futures),สินค้าโภคภัณฑ์
+OIL-WTI,CL=F,น้ำมันดิบ WTI,สินค้าโภคภัณฑ์
+OIL-BRENT,BZ=F,น้ำมันดิบ Brent,สินค้าโภคภัณฑ์
+BTC,BTC-USD,Bitcoin (USD),คริปโต
+ETH,ETH-USD,Ethereum (USD),คริปโต
+USDTHB,THB=X,ดอลลาร์สหรัฐ/บาท,ค่าเงิน
+DXY,DX-Y.NYB,US Dollar Index,ค่าเงิน
